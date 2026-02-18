@@ -101,3 +101,55 @@ export function mapStateTypeToSize(type: string): { w: number; h: number } {
 			return { w: 200, h: 80 }
 	}
 }
+
+// Sequence diagram line types (from SequenceDB.LINETYPE)
+const SIGNAL_TYPES = new Set([0, 1, 3, 4, 5, 6, 24, 25, 33, 34])
+
+export function isSignalMessage(type: number | undefined): boolean {
+	return type !== undefined && SIGNAL_TYPES.has(type)
+}
+
+export function mapParticipantTypeToGeo(type: string): TLGeoShape['props']['geo'] {
+	switch (type) {
+		case 'actor':
+			return 'ellipse'
+		case 'database':
+			return 'oval'
+		default:
+			return 'rectangle'
+	}
+}
+
+export function mapLineTypeToArrowProps(type: number): {
+	dash: TLDefaultDashStyle
+	arrowheadEnd: TLArrowShapeArrowheadStyle
+} {
+	switch (type) {
+		case 0: // SOLID
+			return { dash: 'solid', arrowheadEnd: 'arrow' }
+		case 1: // DOTTED
+			return { dash: 'dotted', arrowheadEnd: 'arrow' }
+		case 3: // SOLID_CROSS
+			return { dash: 'solid', arrowheadEnd: 'bar' }
+		case 4: // DOTTED_CROSS
+			return { dash: 'dotted', arrowheadEnd: 'bar' }
+		case 5: // SOLID_OPEN
+			return { dash: 'solid', arrowheadEnd: 'none' }
+		case 6: // DOTTED_OPEN
+			return { dash: 'dotted', arrowheadEnd: 'none' }
+		case 24: // SOLID_POINT
+			return { dash: 'solid', arrowheadEnd: 'arrow' }
+		case 25: // DOTTED_POINT
+			return { dash: 'dotted', arrowheadEnd: 'arrow' }
+		case 33: // BIDIRECTIONAL_SOLID
+			return { dash: 'solid', arrowheadEnd: 'arrow' }
+		case 34: // BIDIRECTIONAL_DOTTED
+			return { dash: 'dotted', arrowheadEnd: 'arrow' }
+		default:
+			return { dash: 'solid', arrowheadEnd: 'arrow' }
+	}
+}
+
+export function isBidirectional(type: number): boolean {
+	return type === 33 || type === 34
+}
