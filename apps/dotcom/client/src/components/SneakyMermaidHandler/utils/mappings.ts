@@ -71,3 +71,33 @@ export function estimateFlowNodeSize(
 
 	return { w, h }
 }
+
+export function mapStateTypeToGeo(type: string): TLGeoShape['props']['geo'] {
+	switch (type) {
+		case 'choice':
+			return 'diamond'
+		case 'start':
+		case 'end':
+			return 'ellipse'
+		default:
+			return 'rectangle'
+	}
+}
+
+export function mapStateTypeToSize(type: string): { w: number; h: number } {
+	switch (type) {
+		case 'start':
+			return { w: 36, h: 36 }
+		case 'end':
+			return { w: 40, h: 40 }
+		case 'fork':
+		case 'join':
+			return { w: 200, h: 8 }
+		case 'choice':
+			return { w: 100, h: 100 }
+		case 'divider':
+			return { w: 200, h: 4 }
+		default:
+			return { w: 200, h: 80 }
+	}
+}
