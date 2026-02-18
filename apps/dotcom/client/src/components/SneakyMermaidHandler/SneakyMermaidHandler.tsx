@@ -30,6 +30,8 @@ export function SneakyMermaidHandler() {
 				})) as ParseResult
 				const diagramResult = await mermaid.mermaidAPI.getDiagramFromText(content.text)
 
+				const shapesBefore = new Set(editor.getCurrentPageShapeIds())
+
 				switch (parseResult.diagramType) {
 					case 'flowchart-v2': {
 						const db = diagramResult.db as FlowDB
@@ -72,6 +74,13 @@ export function SneakyMermaidHandler() {
 							sources: content.sources,
 						})
 						break
+				}
+
+				const newShapeIds = [...editor.getCurrentPageShapeIds()].filter(
+					(id) => !shapesBefore.has(id)
+				)
+				if (newShapeIds.length) {
+					editor.setSelectedShapes(newShapeIds)
 				}
 			} catch (e) {
 				// not parsable. most likely not mermaid
