@@ -1,0 +1,73 @@
+import { TLArrowShapeArrowheadStyle, TLDefaultDashStyle, TLGeoShape } from 'tldraw'
+
+export function mapEdgeTypeToArrowhead(type: string | undefined): TLArrowShapeArrowheadStyle {
+	if (!type) return 'arrow'
+
+	if (type.includes('point')) return 'arrow'
+	if (type.includes('circle')) return 'dot'
+	if (type.includes('cross')) return 'bar'
+	if (type.includes('open')) return 'none'
+
+	return 'arrow'
+}
+
+export function mapFlowShapeTypeToGeo(type: string | undefined): TLGeoShape['props']['geo'] {
+	switch (type) {
+		case 'diamond':
+			return 'diamond'
+		case 'ellipse':
+		case 'circle':
+		case 'doublecircle':
+			return 'ellipse'
+		case 'stadium':
+		case 'cylinder':
+			return 'oval'
+		case 'hexagon':
+			return 'hexagon'
+		case 'trapezoid':
+		// todo(guillaume) implement inv_trapezoid in sdk at some point, seems easy enough
+		case 'inv_trapezoid':
+			return 'trapezoid'
+		case 'lean_right':
+			return 'rhombus'
+		case 'lean_left':
+			return 'rhombus-2'
+		case 'square':
+		case 'rect':
+		case 'round':
+		case 'subroutine':
+		default:
+			return 'rectangle'
+	}
+}
+
+export function mapEdgeStrokeToDash(stroke: string | undefined): TLDefaultDashStyle {
+	if (!stroke) return 'solid'
+	if (stroke === 'dotted') return 'dotted'
+	return 'solid'
+}
+
+const CHAR_WIDTH = 16
+const PADDING_X = 30
+const LINE_HEIGHT = 28
+const PADDING_Y = 40
+const MIN_W = 100
+const MAX_W = 300
+export function estimateFlowNodeSize(
+	type: string | undefined,
+	label: string | undefined
+): { w: number; h: number } {
+	const textW = (label?.length || 0) * CHAR_WIDTH
+	const w = Math.min(MAX_W, Math.max(MIN_W, textW + PADDING_X))
+	let h = LINE_HEIGHT + PADDING_Y
+
+	if (type === 'diamond') {
+		h = w / 1.5
+	}
+
+	if (type === 'circle') {
+		h = w / 2
+	}
+
+	return { w, h }
+}
