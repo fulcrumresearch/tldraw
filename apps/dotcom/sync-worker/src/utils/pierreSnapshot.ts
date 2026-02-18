@@ -14,7 +14,7 @@ function isTombstonesJson(name: string) {
 }
 
 function isRecordFile(name: string) {
-	return name.includes('/files/') || name.startsWith('files/')
+	return name.includes('/records/') || name.startsWith('records/')
 }
 
 function openTarStream(repo: Repo, ref: string) {

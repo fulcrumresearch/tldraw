@@ -1204,15 +1204,15 @@ export class TLDrawDurableObject extends DurableObject {
 				if (isWipeAll) {
 					for (const [id, doc] of storage.documents.entries()) {
 						commitBuilder.addFileFromString(
-							`files/${id}.json`,
+							`records/${id}.json`,
 							JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
 						)
 						hasRecordChanges = true
 					}
 					const { paths } = await repo.listFiles({ ref: headSha })
 					for (const path of paths) {
-						if (!path.startsWith('files/')) continue
-						const id = path.slice('files/'.length, -'.json'.length)
+						if (!path.startsWith('records/')) continue
+						const id = path.slice('records/'.length, -'.json'.length)
 						if (!storage.documents.has(id)) {
 							commitBuilder.deletePath(path)
 						}
@@ -1221,7 +1221,7 @@ export class TLDrawDurableObject extends DurableObject {
 					for (const [id, doc] of storage.documents.entries()) {
 						if (doc.lastChangedClock > pierreDocClock) {
 							commitBuilder.addFileFromString(
-								`files/${id}.json`,
+								`records/${id}.json`,
 								JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
 							)
 							hasRecordChanges = true
@@ -1229,7 +1229,7 @@ export class TLDrawDurableObject extends DurableObject {
 					}
 					for (const [id, clock] of storage.tombstones.entries()) {
 						if (clock > pierreDocClock) {
-							commitBuilder.deletePath(`files/${id}.json`)
+							commitBuilder.deletePath(`records/${id}.json`)
 							hasRecordChanges = true
 						}
 					}
@@ -1299,7 +1299,7 @@ export class TLDrawDurableObject extends DurableObject {
 
 		for (const [id, doc] of storage.documents.entries()) {
 			commitBuilder.addFileFromString(
-				`files/${id}.json`,
+				`records/${id}.json`,
 				JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
 			)
 		}
