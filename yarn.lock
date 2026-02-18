@@ -6260,14 +6260,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@pierre/storage@npm:^0.1.1":
-  version: 0.1.2
-  resolution: "@pierre/storage@npm:0.1.2"
+"@pierre/storage@npm:^1.0.2":
+  version: 1.0.2
+  resolution: "@pierre/storage@npm:1.0.2"
   dependencies:
     jose: "npm:^5.10.0"
     snakecase-keys: "npm:^9.0.2"
     zod: "npm:^3.23.8"
-  checksum: 10/0d433b05e2d8c7490c9bbb5d3f8945b11e4cdc9c6086c78881fc603eb18e4c24a083216b1c62039144b23811a1d5d5706e18427f54753304d45135fda3febbab
+  checksum: 10/e4a21e275f752f832ae3f69d6f6980117f5164388e003da1fea8d740c0c1e5399ca03d12f41179b450b8f02951b821ccbe13ab10bf95a051d0efa220561499b6
   languageName: node
   linkType: hard
 
@@ -10222,7 +10222,7 @@ __metadata:
   dependencies:
     "@clerk/backend": "npm:^1.23.7"
     "@cloudflare/workers-types": "npm:^4.20250913.0"
-    "@pierre/storage": "npm:^0.1.1"
+    "@pierre/storage": "npm:^1.0.2"
     "@rocicorp/zero": "npm:0.25.12"
     "@supabase/auth-helpers-remix": "npm:^0.2.6"
     "@supabase/supabase-js": "npm:^2.48.1"

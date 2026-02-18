@@ -1,7 +1,7 @@
 /// <reference no-default-lib="true"/>
 
 import { R2Bucket } from '@cloudflare/workers-types'
-import { RefUpdateError } from '@pierre/storage'
+import { RefUpdateError, type Repo } from '@pierre/storage'
 import { SupabaseClient } from '@supabase/supabase-js'
 import {
 	DB,
@@ -53,6 +53,7 @@ import { EventData, writeDataPoint } from './utils/analytics'
 import { createPierreClient } from './utils/createPierreClient'
 import { createSupabaseClient } from './utils/createSupabaseClient'
 import { getRoomDurableObject } from './utils/durableObjects'
+import { reconstructSnapshotFromPierre } from './utils/pierreSnapshot'
 import { isRateLimited } from './utils/rateLimit'
 import { getSlug } from './utils/roomOpenMode'
 import { throttle } from './utils/throttle'
@@ -203,6 +204,7 @@ export class TLDrawDurableObject extends DurableObject {
 	// For persistence
 	supabaseClient: SupabaseClient | void
 	pierreClient: ReturnType<typeof createPierreClient>
+	pierreState: PierreState | null = null
 
 	// For analytics
 	measure: Analytics | undefined
@@ -363,16 +365,14 @@ export class TLDrawDurableObject extends DurableObject {
 				if (!repo) {
 					return new Response('Pierre not available', { status: 503 })
 				}
-				const fileStream = await repo.getFileStream({
-					path: SNAPSHOT_FILE_NAME,
-					ref: commitHash,
-				})
-				dataText = await fileStream.text()
+				const snapshot = await reconstructSnapshotFromPierre(repo, commitHash)
+				dataText = JSON.stringify(snapshot)
 				await repo.restoreCommit({
 					targetCommitSha: commitHash,
 					targetBranch: 'main',
 					author: PIERRE_AUTHOR,
 				})
+				this.pierreState = null
 			} else {
 				const timestamp = ((await req.json()) as any).timestamp
 				if (!timestamp) {
@@ -968,6 +968,7 @@ export class TLDrawDurableObject extends DurableObject {
 
 						const key = getR2KeyForRoom({ slug: slug, isApp: this.documentInfo.isApp })
 						await this._uploadSnapshotToR2(snapshot, key)
+						await this.persistToPierre(storage as InMemorySyncStorage<TLRecord>)
 
 						this.logEvent({ type: 'persist_success', attempts: attempt })
 						this._lastPersistedClock = snapshot.documentClock
@@ -1020,7 +1021,6 @@ export class TLDrawDurableObject extends DurableObject {
 		// Then upload to version cache
 		const versionKey = `${key}/${new Date().toISOString()}`
 		await this._uploadSnapshotToBucket(this.r2.versionCache, snapshot, versionKey)
-		await this.persistToPierre(versionKey)
 	}
 
 	private async _uploadSnapshotToBucket(bucket: R2Bucket, snapshot: RoomSnapshot, key: string) {
@@ -1117,46 +1117,204 @@ export class TLDrawDurableObject extends DurableObject {
 		) {
 			return null
 		}
-		const repoId = `${this.env.TLDRAW_ENV}/snapshots/${this.documentInfo.slug}`
+		const repoId = `${this.env.TLDRAW_ENV}/files/${this.documentInfo.slug}`
 		return (
 			(await this.pierreClient.findOne({ id: repoId })) ??
 			(await this.pierreClient.createRepo({ id: repoId }))
 		)
 	}
 
-	private async persistToPierre(key: string) {
+	/**
+	 * Sync local Pierre tracking state from the remote repo. Fetches HEAD sha,
+	 * meta.json (for documentClock), and tombstones.json.
+	 * Returns the repo if it exists and has content, or null for a brand-new repo.
+	 */
+	private async syncPierreState(repo: Repo) {
+		const { paths, ref } = await repo.listFiles()
+		if (paths.length === 0) {
+			this.pierreState = null
+			return false
+		}
+
+		const metaResp = await repo.getFileStream({ path: 'meta.json', ref })
+		const meta = (await metaResp.json()) as { documentClock?: number }
+
+		let tombstones: Record<string, number> = {}
+		if (paths.includes('tombstones.json')) {
+			const tombResp = await repo.getFileStream({ path: 'tombstones.json', ref })
+			tombstones = (await tombResp.json()) as Record<string, number>
+		}
+
+		this.pierreState = {
+			headSha: ref,
+			documentClock: meta.documentClock ?? 0,
+			tombstones,
+		}
+		return true
+	}
+
+	private async persistToPierre(storage: InMemorySyncStorage<TLRecord>) {
 		try {
 			const repo = await this.getPierreRepo()
 			if (!repo) return
 
-			// Get the snapshot from R2 to create a readable stream
-			const r2Object = await this.r2.versionCache.get(key)
-			if (!r2Object) {
-				console.warn('Failed to get R2 object for Pierre upload:', key)
-				return
-			}
+			const MAX_CAS_RETRIES = 3
+			for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+				if (!this.pierreState) {
+					const hasContent = await this.syncPierreState(repo)
+					if (!hasContent) {
+						await this.pierreFullWrite(repo, storage, false)
+						return
+					}
+				}
 
-			// Create commit with the snapshot
-			const timestamp = new Date().toISOString()
-			await repo
-				.createCommit({
+				const {
+					headSha,
+					documentClock: pierreDocClock,
+					tombstones: pierreTombstones,
+				} = this.pierreState!
+				const currentDocClock = storage.documentClock.get()
+				const tombstoneHistoryStart = storage.tombstoneHistoryStartsAtClock.get()
+				const isWipeAll = pierreDocClock < tombstoneHistoryStart
+
+				const timestamp = new Date().toISOString()
+				const commitBuilder = repo.createCommit({
 					targetBranch: 'main',
 					commitMessage: `Snapshot at ${timestamp}`,
 					author: PIERRE_AUTHOR,
+					expectedHeadSha: headSha,
 				})
-				.addFile(SNAPSHOT_FILE_NAME, r2Object.body)
-				.send()
-				.catch((e) => {
-					// ignore no changes to commit errors
-					if (e instanceof RefUpdateError && e.message.match('no changes to commit')) {
-						return
+
+				const meta = {
+					clock: currentDocClock,
+					documentClock: currentDocClock,
+					tombstoneHistoryStartsAtClock: tombstoneHistoryStart,
+					schema: storage.schema.get(),
+				}
+				commitBuilder.addFileFromString('meta.json', JSON.stringify(meta))
+
+				const currentTombstones = Object.fromEntries(storage.tombstones.entries())
+				const tombstonesChanged = !shallowObjectEquals(currentTombstones, pierreTombstones)
+				if (tombstonesChanged) {
+					commitBuilder.addFileFromString('tombstones.json', JSON.stringify(currentTombstones))
+				}
+
+				let hasRecordChanges = false
+
+				if (isWipeAll) {
+					for (const [id, doc] of storage.documents.entries()) {
+						commitBuilder.addFileFromString(
+							`files/${id}.json`,
+							JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
+						)
+						hasRecordChanges = true
 					}
-					throw e
-				})
+					const { paths } = await repo.listFiles({ ref: headSha })
+					for (const path of paths) {
+						if (!path.startsWith('files/')) continue
+						const id = path.slice('files/'.length, -'.json'.length)
+						if (!storage.documents.has(id)) {
+							commitBuilder.deletePath(path)
+						}
+					}
+				} else {
+					for (const [id, doc] of storage.documents.entries()) {
+						if (doc.lastChangedClock > pierreDocClock) {
+							commitBuilder.addFileFromString(
+								`files/${id}.json`,
+								JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
+							)
+							hasRecordChanges = true
+						}
+					}
+					for (const [id, clock] of storage.tombstones.entries()) {
+						if (clock > pierreDocClock) {
+							commitBuilder.deletePath(`files/${id}.json`)
+							hasRecordChanges = true
+						}
+					}
+				}
+
+				if (!hasRecordChanges && !tombstonesChanged && pierreDocClock === currentDocClock) {
+					return
+				}
+
+				try {
+					const result = await commitBuilder.send().catch((e) => {
+						if (e instanceof RefUpdateError && e.message.match('no changes to commit')) {
+							return null
+						}
+						throw e
+					})
+
+					this.pierreState = {
+						headSha: result ? result.refUpdate.newSha : headSha,
+						documentClock: currentDocClock,
+						tombstones: tombstonesChanged ? currentTombstones : pierreTombstones,
+					}
+					return
+				} catch (error) {
+					if (error instanceof RefUpdateError) {
+						console.warn('Pierre CAS conflict, retrying:', error.message)
+						this.pierreState = null
+						continue
+					}
+					throw error
+				}
+			}
+			console.error('Pierre: exhausted CAS retries')
 		} catch (error) {
-			// Log but don't fail the main persist operation
 			console.error('Failed to persist to Pierre:', error)
 			this.reportError(error)
+		}
+	}
+
+	/**
+	 * Full write of all records to Pierre (used for first commit or when repo is empty).
+	 */
+	private async pierreFullWrite(
+		repo: Repo,
+		storage: InMemorySyncStorage<TLRecord>,
+		useExpectedHead: boolean
+	) {
+		const currentDocClock = storage.documentClock.get()
+		const timestamp = new Date().toISOString()
+		const commitBuilder = repo.createCommit({
+			targetBranch: 'main',
+			commitMessage: `Snapshot at ${timestamp}`,
+			author: PIERRE_AUTHOR,
+			expectedHeadSha: useExpectedHead ? this.pierreState?.headSha : undefined,
+		})
+
+		const meta = {
+			clock: currentDocClock,
+			documentClock: currentDocClock,
+			tombstoneHistoryStartsAtClock: storage.tombstoneHistoryStartsAtClock.get(),
+			schema: storage.schema.get(),
+		}
+		commitBuilder.addFileFromString('meta.json', JSON.stringify(meta))
+
+		const currentTombstones = Object.fromEntries(storage.tombstones.entries())
+		commitBuilder.addFileFromString('tombstones.json', JSON.stringify(currentTombstones))
+
+		for (const [id, doc] of storage.documents.entries()) {
+			commitBuilder.addFileFromString(
+				`files/${id}.json`,
+				JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
+			)
+		}
+
+		const result = await commitBuilder.send().catch((e) => {
+			if (e instanceof RefUpdateError && e.message.match('no changes to commit')) {
+				return null
+			}
+			throw e
+		})
+
+		this.pierreState = {
+			headSha: result ? result.refUpdate.newSha : (this.pierreState?.headSha ?? ''),
+			documentClock: currentDocClock,
+			tombstones: currentTombstones,
 		}
 	}
 
@@ -1365,5 +1523,20 @@ async function listAllObjectKeys(bucket: R2Bucket, prefix: string): Promise<stri
 const PERSIST_RETRIES_NOTIFY_THRESHOLD = 10
 const PERSIST_RETRIES_MAX = 100
 
-const SNAPSHOT_FILE_NAME = 'snapshot.json'
 const PIERRE_AUTHOR = { email: 'huppy@tldraw.com', name: 'huppy [bot]' }
+
+interface PierreState {
+	headSha: string
+	documentClock: number
+	tombstones: Record<string, number>
+}
+
+function shallowObjectEquals(a: Record<string, number>, b: Record<string, number>): boolean {
+	const aKeys = Object.keys(a)
+	const bKeys = Object.keys(b)
+	if (aKeys.length !== bKeys.length) return false
+	for (const key of aKeys) {
+		if (a[key] !== b[key]) return false
+	}
+	return true
+}
