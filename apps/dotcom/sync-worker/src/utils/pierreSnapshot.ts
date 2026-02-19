@@ -39,14 +39,12 @@ export async function reconstructSnapshotFromPierre(
 	const documents: Array<{ state: any; lastChangedClock: number }> = []
 
 	for await (const entry of readTarEntries(reader)) {
-		const name = entry.name
-		const text = TEXT_DECODER.decode(entry.data)
-		if (isMetaJson(name)) {
-			meta = JSON.parse(text)
-		} else if (isTombstonesJson(name)) {
-			tombstones = JSON.parse(text)
-		} else if (isRecordFile(name)) {
-			const { state, lastChangedClock } = JSON.parse(text)
+		if (isMetaJson(entry.name)) {
+			meta = JSON.parse(entry.data)
+		} else if (isTombstonesJson(entry.name)) {
+			tombstones = JSON.parse(entry.data)
+		} else if (isRecordFile(entry.name)) {
+			const { state, lastChangedClock } = JSON.parse(entry.data)
 			documents.push({ state, lastChangedClock })
 		}
 	}
@@ -81,31 +79,30 @@ export async function streamSnapshotJsonFromPierre(
 			try {
 				let meta: any = null
 				let tombstonesRaw = '{}'
-				const bufferedRecords: Uint8Array[] = []
+				const bufferedRecords: string[] = []
 				let prefixWritten = false
 				let firstRecord = true
 
 				for await (const entry of readTarEntries(reader)) {
-					const name = entry.name
-					if (isMetaJson(name)) {
-						meta = JSON.parse(TEXT_DECODER.decode(entry.data))
-					} else if (isTombstonesJson(name)) {
-						tombstonesRaw = TEXT_DECODER.decode(entry.data)
-					} else if (isRecordFile(name)) {
+					if (isMetaJson(entry.name)) {
+						meta = JSON.parse(entry.data)
+					} else if (isTombstonesJson(entry.name)) {
+						tombstonesRaw = entry.data
+					} else if (isRecordFile(entry.name)) {
 						if (!prefixWritten && meta) {
 							emitPrefix(controller, meta, tombstonesRaw)
 							prefixWritten = true
-							for (const buf of bufferedRecords) {
+							for (const rec of bufferedRecords) {
 								if (!firstRecord) controller.enqueue(TEXT_ENCODER.encode(','))
 								firstRecord = false
-								controller.enqueue(buf)
+								controller.enqueue(TEXT_ENCODER.encode(rec))
 							}
 							bufferedRecords.length = 0
 						}
 						if (prefixWritten) {
 							if (!firstRecord) controller.enqueue(TEXT_ENCODER.encode(','))
 							firstRecord = false
-							controller.enqueue(entry.data)
+							controller.enqueue(TEXT_ENCODER.encode(entry.data))
 						} else {
 							bufferedRecords.push(entry.data)
 						}
@@ -118,10 +115,10 @@ export async function streamSnapshotJsonFromPierre(
 						return
 					}
 					emitPrefix(controller, meta, tombstonesRaw)
-					for (const buf of bufferedRecords) {
+					for (const rec of bufferedRecords) {
 						if (!firstRecord) controller.enqueue(TEXT_ENCODER.encode(','))
 						firstRecord = false
-						controller.enqueue(buf)
+						controller.enqueue(TEXT_ENCODER.encode(rec))
 					}
 				}
 
@@ -150,68 +147,87 @@ function emitPrefix(
 }
 
 /**
- * Streaming tar entry reader. Reads from a ReadableStreamDefaultReader,
- * buffering only the minimum needed — one 512-byte header at a time plus
- * the current file's data. Yields regular file entries as they're parsed.
+ * Streaming tar entry reader backed by a single growable buffer.
+ * Incoming stream chunks are appended in-place; the buffer compacts
+ * (via copyWithin) only when space runs low, and grows only when
+ * compaction isn't enough. File data is decoded to a string before
+ * yielding, so the buffer is safe to reuse immediately — no slice needed.
  */
 async function* readTarEntries(
 	reader: ReadableStreamDefaultReader<Uint8Array>
-): AsyncGenerator<{ name: string; data: Uint8Array }> {
-	let buf = new Uint8Array(0)
+): AsyncGenerator<{ name: string; data: string }> {
+	let buf = new Uint8Array(65_536)
+	let pos = 0 // start of unconsumed data
+	let end = 0 // end of valid data
 	let done = false
 
-	async function pull(needed: number) {
-		while (buf.length < needed) {
+	function available() {
+		return end - pos
+	}
+
+	async function ensure(needed: number) {
+		while (available() < needed) {
 			const result = await reader.read()
 			if (result.done) {
 				done = true
 				return
 			}
-			const merged = new Uint8Array(buf.length + result.value.length)
-			merged.set(buf)
-			merged.set(result.value, buf.length)
-			buf = merged
+			const chunk = result.value
+			if (end + chunk.length > buf.length) {
+				// Compact first: shift unconsumed data to front
+				if (pos > 0) {
+					buf.copyWithin(0, pos, end)
+					end -= pos
+					pos = 0
+				}
+				// Grow if still not enough room
+				if (end + chunk.length > buf.length) {
+					const newBuf = new Uint8Array(Math.max(buf.length * 2, end + chunk.length))
+					newBuf.set(buf.subarray(0, end))
+					buf = newBuf
+				}
+			}
+			buf.set(chunk, end)
+			end += chunk.length
 		}
 	}
 
-	function consume(n: number): Uint8Array {
-		const slice = buf.subarray(0, n)
-		buf = buf.subarray(n)
-		return slice
-	}
-
 	while (true) {
-		await pull(TAR_BLOCK)
-		if (done || buf.length < TAR_BLOCK) break
-
-		const header = consume(TAR_BLOCK)
+		await ensure(TAR_BLOCK)
+		if (done || available() < TAR_BLOCK) break
 
 		// Two consecutive zero blocks = end of archive
-		if (header.every((b) => b === 0)) break
+		let allZero = true
+		for (let i = pos; i < pos + TAR_BLOCK; i++) {
+			if (buf[i] !== 0) {
+				allZero = false
+				break
+			}
+		}
+		if (allZero) break
 
-		const name = readString(header, 0, 100)
-		const sizeOctal = readString(header, 124, 12)
+		// Read header fields directly from buffer (no copy)
+		const h = pos
+		const name = readString(buf, h, 100)
+		const sizeOctal = readString(buf, h + 124, 12)
 		const size = parseInt(sizeOctal, 8) || 0
-		const typeFlag = header[156]
-
-		// Handle UStar/PAX long name prefix
-		const prefix = readString(header, 345, 155)
+		const typeFlag = buf[h + 156]
+		const prefix = readString(buf, h + 345, 155)
 		const fullName = prefix ? `${prefix}/${name}` : name
+		pos += TAR_BLOCK
 
 		const paddedSize = Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
 
 		if ((typeFlag === 0x30 || typeFlag === 0) && fullName && size > 0) {
-			await pull(paddedSize)
-			if (done && buf.length < size) break
-			const data = consume(paddedSize).subarray(0, size)
+			await ensure(paddedSize)
+			if (done && available() < size) break
+			const data = TEXT_DECODER.decode(buf.subarray(pos, pos + size))
+			pos += paddedSize
 			yield { name: fullName, data }
-		} else {
-			// Skip non-regular entries (directories, symlinks, etc.)
-			if (paddedSize > 0) {
-				await pull(paddedSize)
-				if (done && buf.length < paddedSize) break
-				consume(paddedSize)
-			}
+		} else if (paddedSize > 0) {
+			await ensure(paddedSize)
+			if (done && available() < paddedSize) break
+			pos += paddedSize
 		}
 	}
 
