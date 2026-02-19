@@ -1,7 +1,7 @@
 /// <reference no-default-lib="true"/>
 
 import { R2Bucket } from '@cloudflare/workers-types'
-import { RefUpdateError, type Repo } from '@pierre/storage'
+import { ApiError, RefUpdateError, type Repo } from '@pierre/storage'
 import { SupabaseClient } from '@supabase/supabase-js'
 import {
 	DB,
@@ -367,11 +367,6 @@ export class TLDrawDurableObject extends DurableObject {
 				}
 				const snapshot = await reconstructSnapshotFromPierre(repo, commitHash)
 				dataText = JSON.stringify(snapshot)
-				await repo.restoreCommit({
-					targetCommitSha: commitHash,
-					targetBranch: 'main',
-					author: PIERRE_AUTHOR,
-				})
 				this.pierreState = null
 			} else {
 				const timestamp = ((await req.json()) as any).timestamp
@@ -968,7 +963,7 @@ export class TLDrawDurableObject extends DurableObject {
 
 						const key = getR2KeyForRoom({ slug: slug, isApp: this.documentInfo.isApp })
 						await this._uploadSnapshotToR2(snapshot, key)
-						await this.persistToPierre(storage as InMemorySyncStorage<TLRecord>)
+						await this.persistToPierre(storage, snapshot)
 
 						this.logEvent({ type: 'persist_success', attempts: attempt })
 						this._lastPersistedClock = snapshot.documentClock
@@ -1125,57 +1120,65 @@ export class TLDrawDurableObject extends DurableObject {
 	}
 
 	/**
-	 * Sync local Pierre tracking state from the remote repo. Fetches HEAD sha,
-	 * meta.json (for documentClock), and tombstones.json.
-	 * Returns the repo if it exists and has content, or null for a brand-new repo.
+	 * Sync local Pierre tracking state from the remote repo. Fetches HEAD sha
+	 * and meta.json (for documentClock). For empty repos, sets documentClock
+	 * to -1 so getChangesSince returns all records.
 	 */
 	private async syncPierreState(repo: Repo) {
-		const { paths, ref } = await repo.listFiles()
+		let listing: { paths: string[]; ref: string }
+		try {
+			listing = await repo.listFiles()
+		} catch (error) {
+			if (error instanceof ApiError && error.status === 404) {
+				this.pierreState = { headSha: undefined, documentClock: -1 }
+				return
+			}
+			throw error
+		}
+
+		const { paths, ref } = listing
 		if (paths.length === 0) {
-			this.pierreState = null
-			return false
+			this.pierreState = { headSha: undefined, documentClock: -1 }
+			return
 		}
 
 		const metaResp = await repo.getFileStream({ path: 'meta.json', ref })
 		const meta = (await metaResp.json()) as { documentClock?: number }
 
-		let tombstones: Record<string, number> = {}
-		if (paths.includes('tombstones.json')) {
-			const tombResp = await repo.getFileStream({ path: 'tombstones.json', ref })
-			tombstones = (await tombResp.json()) as Record<string, number>
-		}
-
 		this.pierreState = {
 			headSha: ref,
 			documentClock: meta.documentClock ?? 0,
-			tombstones,
 		}
-		return true
 	}
 
-	private async persistToPierre(storage: InMemorySyncStorage<TLRecord>) {
+	private async persistToPierre(storage: TLSyncStorage<TLRecord>, snapshot: RoomSnapshot) {
 		try {
 			const repo = await this.getPierreRepo()
 			if (!repo) return
 
+			const currentDocClock = storage.getClock()
+
 			const MAX_CAS_RETRIES = 3
 			for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
 				if (!this.pierreState) {
-					const hasContent = await this.syncPierreState(repo)
-					if (!hasContent) {
-						await this.pierreFullWrite(repo, storage, false)
-						return
-					}
+					await this.syncPierreState(repo)
 				}
 
-				const {
-					headSha,
-					documentClock: pierreDocClock,
-					tombstones: pierreTombstones,
-				} = this.pierreState!
-				const currentDocClock = storage.documentClock.get()
-				const tombstoneHistoryStart = storage.tombstoneHistoryStartsAtClock.get()
-				const isWipeAll = pierreDocClock < tombstoneHistoryStart
+				const { headSha, documentClock: pierreDocClock } = this.pierreState!
+
+				const { result: changes } = storage.transaction((txn) =>
+					txn.getChangesSince(pierreDocClock)
+				)
+
+				if (!changes) return
+
+				const { diff } = changes
+				const hasPuts = Object.keys(diff.puts).length > 0
+				const hasDeletes = diff.deletes.length > 0
+
+				if (!hasPuts && !hasDeletes && pierreDocClock === currentDocClock) {
+					return
+				}
 
 				const timestamp = new Date().toISOString()
 				const commitBuilder = repo.createCommit({
@@ -1188,55 +1191,35 @@ export class TLDrawDurableObject extends DurableObject {
 				const meta = {
 					clock: currentDocClock,
 					documentClock: currentDocClock,
-					tombstoneHistoryStartsAtClock: tombstoneHistoryStart,
-					schema: storage.schema.get(),
+					tombstoneHistoryStartsAtClock: snapshot.tombstoneHistoryStartsAtClock ?? currentDocClock,
+					schema: snapshot.schema,
 				}
 				commitBuilder.addFileFromString('meta.json', JSON.stringify(meta))
 
-				const currentTombstones = Object.fromEntries(storage.tombstones.entries())
-				const tombstonesChanged = !shallowObjectEquals(currentTombstones, pierreTombstones)
-				if (tombstonesChanged) {
-					commitBuilder.addFileFromString('tombstones.json', JSON.stringify(currentTombstones))
+				for (const [id, put] of Object.entries(diff.puts)) {
+					const state = Array.isArray(put) ? put[1] : put
+					commitBuilder.addFileFromString(
+						`records/${id}.json`,
+						JSON.stringify({ state, lastChangedClock: currentDocClock })
+					)
 				}
 
-				let hasRecordChanges = false
+				for (const id of diff.deletes) {
+					commitBuilder.deletePath(`records/${id}.json`)
+				}
 
-				if (isWipeAll) {
-					for (const [id, doc] of storage.documents.entries()) {
-						commitBuilder.addFileFromString(
-							`records/${id}.json`,
-							JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
-						)
-						hasRecordChanges = true
-					}
+				// On wipeAll, pruned tombstones won't appear in diff.deletes,
+				// so scan Pierre for stale record files and remove them.
+				if (changes.wipeAll && headSha) {
+					const putIds = new Set(Object.keys(diff.puts))
 					const { paths } = await repo.listFiles({ ref: headSha })
 					for (const path of paths) {
 						if (!path.startsWith('records/')) continue
 						const id = path.slice('records/'.length, -'.json'.length)
-						if (!storage.documents.has(id)) {
+						if (!putIds.has(id)) {
 							commitBuilder.deletePath(path)
 						}
 					}
-				} else {
-					for (const [id, doc] of storage.documents.entries()) {
-						if (doc.lastChangedClock > pierreDocClock) {
-							commitBuilder.addFileFromString(
-								`records/${id}.json`,
-								JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
-							)
-							hasRecordChanges = true
-						}
-					}
-					for (const [id, clock] of storage.tombstones.entries()) {
-						if (clock > pierreDocClock) {
-							commitBuilder.deletePath(`records/${id}.json`)
-							hasRecordChanges = true
-						}
-					}
-				}
-
-				if (!hasRecordChanges && !tombstonesChanged && pierreDocClock === currentDocClock) {
-					return
 				}
 
 				try {
@@ -1250,7 +1233,6 @@ export class TLDrawDurableObject extends DurableObject {
 					this.pierreState = {
 						headSha: result ? result.refUpdate.newSha : headSha,
 						documentClock: currentDocClock,
-						tombstones: tombstonesChanged ? currentTombstones : pierreTombstones,
 					}
 					return
 				} catch (error) {
@@ -1266,55 +1248,6 @@ export class TLDrawDurableObject extends DurableObject {
 		} catch (error) {
 			console.error('Failed to persist to Pierre:', error)
 			this.reportError(error)
-		}
-	}
-
-	/**
-	 * Full write of all records to Pierre (used for first commit or when repo is empty).
-	 */
-	private async pierreFullWrite(
-		repo: Repo,
-		storage: InMemorySyncStorage<TLRecord>,
-		useExpectedHead: boolean
-	) {
-		const currentDocClock = storage.documentClock.get()
-		const timestamp = new Date().toISOString()
-		const commitBuilder = repo.createCommit({
-			targetBranch: 'main',
-			commitMessage: `Snapshot at ${timestamp}`,
-			author: PIERRE_AUTHOR,
-			expectedHeadSha: useExpectedHead ? this.pierreState?.headSha : undefined,
-		})
-
-		const meta = {
-			clock: currentDocClock,
-			documentClock: currentDocClock,
-			tombstoneHistoryStartsAtClock: storage.tombstoneHistoryStartsAtClock.get(),
-			schema: storage.schema.get(),
-		}
-		commitBuilder.addFileFromString('meta.json', JSON.stringify(meta))
-
-		const currentTombstones = Object.fromEntries(storage.tombstones.entries())
-		commitBuilder.addFileFromString('tombstones.json', JSON.stringify(currentTombstones))
-
-		for (const [id, doc] of storage.documents.entries()) {
-			commitBuilder.addFileFromString(
-				`records/${id}.json`,
-				JSON.stringify({ state: doc.state, lastChangedClock: doc.lastChangedClock })
-			)
-		}
-
-		const result = await commitBuilder.send().catch((e) => {
-			if (e instanceof RefUpdateError && e.message.match('no changes to commit')) {
-				return null
-			}
-			throw e
-		})
-
-		this.pierreState = {
-			headSha: result ? result.refUpdate.newSha : (this.pierreState?.headSha ?? ''),
-			documentClock: currentDocClock,
-			tombstones: currentTombstones,
 		}
 	}
 
@@ -1526,17 +1459,6 @@ const PERSIST_RETRIES_MAX = 100
 const PIERRE_AUTHOR = { email: 'huppy@tldraw.com', name: 'huppy [bot]' }
 
 interface PierreState {
-	headSha: string
+	headSha: string | undefined
 	documentClock: number
-	tombstones: Record<string, number>
-}
-
-function shallowObjectEquals(a: Record<string, number>, b: Record<string, number>): boolean {
-	const aKeys = Object.keys(a)
-	const bKeys = Object.keys(b)
-	if (aKeys.length !== bKeys.length) return false
-	for (const key of aKeys) {
-		if (a[key] !== b[key]) return false
-	}
-	return true
 }
