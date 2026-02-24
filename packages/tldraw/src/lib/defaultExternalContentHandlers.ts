@@ -167,7 +167,7 @@ export async function defaultHandleExternalFileReplaceContent(
 	if (!isSuccess) assert(false, 'File checks failed')
 
 	const sanitizedFile = await maybeSanitizeSvgFile(file)
-	if (!sanitizedFile) return
+	if (!sanitizedFile) assert(false, 'SVG file contained no safe content')
 	const shape = editor.getShape(shapeId)
 	if (!shape) assert(false, 'Shape not found')
 
@@ -309,9 +309,11 @@ export async function defaultHandleExternalSvgTextContent(
 	editor: Editor,
 	{ point, text }: { point?: VecLike; text: string }
 ) {
-	const { sanitizeSvg } = await import('./utils/svg/sanitizeSvg')
-	text = sanitizeSvg(text)
-	if (!text) return
+	const { defaultSanitizeSvg } = await import('./utils/svg/sanitizeSvg')
+	text = defaultSanitizeSvg(text)
+	if (!text.includes('<svg')) {
+		throw new Error('SVG was fully sanitized — it contained no safe content')
+	}
 
 	const position =
 		point ??
@@ -411,13 +413,7 @@ export async function defaultHandleExternalFileContent(
 		if (!isSuccess) continue
 
 		const sanitizedFile = await maybeSanitizeSvgFile(file)
-		if (!sanitizedFile) {
-			toasts.addToast({
-				title: msg('assets.files.upload-failed'),
-				severity: 'error',
-			})
-			continue
-		}
+		if (!sanitizedFile) continue
 		const assetInfo = await getAssetInfo(sanitizedFile, options)
 		if (acceptedImageMimeTypes.includes(sanitizedFile.type)) {
 			editor.createTemporaryAssetPreview(assetInfo.id, sanitizedFile)
@@ -865,15 +861,11 @@ export function createEmptyBookmarkShape(
 
 async function maybeSanitizeSvgFile(file: File): Promise<File | null> {
 	if (file.type !== 'image/svg+xml') return file
-	try {
-		const text = await file.text()
-		const { sanitizeSvg } = await import('./utils/svg/sanitizeSvg')
-		const sanitized = sanitizeSvg(text)
-		if (!sanitized) return null
-		return new File([sanitized], file.name, { type: file.type, lastModified: file.lastModified })
-	} catch {
-		return null
-	}
+	const text = await file.text()
+	const { defaultSanitizeSvg } = await import('./utils/svg/sanitizeSvg')
+	const sanitized = defaultSanitizeSvg(text)
+	if (!sanitized.includes('<svg')) return null
+	return new File([sanitized], file.name, { type: file.type, lastModified: file.lastModified })
 }
 
 /**
